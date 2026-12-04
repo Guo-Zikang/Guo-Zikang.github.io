@@ -79,6 +79,40 @@ lang: zh-CN
 
 **上下文要多长才值得投机？** MagicDec 在图 3 的理论分析中使用了 batch size 256、接受率 0.8 和草稿 KV 预算 512。使用分组查询注意力（GQA）的 LLaMA-3.1-8B 比采用普通多头注意力的 LLaMA-2-7B-32K 更晚达到论文定义的临界长度，因为 GQA 减少了每个 token 的 KV 读取量。论文还报告，在其 8 张 A100 的实验设置下，序列长度超过约 4,000 token 后可以观察到加速，且收益随 batch size 增大。临界长度取决于模型、硬件和草稿策略。 [MagicDec 图 3 与实验](https://arxiv.org/html/2408.11049)
 
+## 投机解码在推理框架中的实践
+
+把投机解码接入服务框架时，有两个直接影响性能的问题：草稿生成要花多久，以及目标模型每轮应该验证多少 token。下面五种方法分别从模型结构、并行起草和验证调度入手。
+
+### 原生 MTP：用模型自带的模块起草
+
+DeepSeek-V3 在预训练时加入了多 token 预测（Multi-Token Prediction，MTP）目标。部署时可以复用模型自带的 MTP 模块生成候选，省去另外加载一个独立的小语言模型。MTP-1 每轮只猜一个 token。如果猜中，目标模型还能用本轮算出的分布推进一个 token。 [DeepSeek-V3 技术报告](https://arxiv.org/abs/2412.19437)
+
+vLLM 和 SGLang 都支持原生 MTP。SGLang 对 DeepSeek-V3 的测试显示，在 H200、TP=8 的设置下，相比普通解码，开启 MTP 后 batch size 1 的解码速度最高达到 **1.8 倍**，batch size 32 时达到 **1.5 倍**。 [SGLang 部署文档](https://sgl-project.github.io/basic_usage/deepseek_v3.html) · [vLLM 投机解码文档](https://docs.vllm.ai/en/latest/features/speculative_decoding/index.html)
+
+### EAGLE-3 / 3.1：让草稿模型适应更深的预测
+
+前面介绍的 EAGLE 在特征空间预测下一步表示。EAGLE-3 改为融合目标模型低层、中层和高层的隐藏状态来预测 token，并在训练时让草稿模型接触自己预测产生的输入。EAGLE 3.1 进一步调整特征归一化和跨步反馈，让草稿在长上下文、不同聊天模板和系统提示下保持更稳定的接受长度。 [EAGLE-3 论文](https://arxiv.org/abs/2503.01840) · [EAGLE 3.1 技术介绍](https://vllm.ai/blog/2026-05-26-eagle-3-1)
+
+两个框架都支持 EAGLE-3。vLLM 团队还公布了 3.1 的服务基准。在 GB200、TP=4 上用 Kimi-K2.6-NVFP4 跑 SPEED-Bench 代码任务，相比关闭投机解码，并发 1 和 16 时的单用户输出吞吐分别达到 **2.03 倍**和 **1.66 倍**。 [SGLang 文档](https://docs.sglang.io/docs/advanced_features/speculative_decoding#eagle-3-decoding) · [vLLM 基准](https://vllm.ai/blog/2026-05-26-eagle-3-1)
+
+### DFlash：一次前向生成整块草稿
+
+目标模型已经可以并行验证时，逐 token 起草本身也可能成为瓶颈。DFlash 用轻量的块扩散草稿模型，以目标模型的隐藏状态为条件，在**一次草稿前向**里并行预测一整块 token，再交给目标模型验证。 [DFlash 论文](https://arxiv.org/abs/2602.06036)
+
+vLLM 和 SGLang 都有公开实现。在 SGLang、Modal 和 Z Lab 公布的 Qwen3.5-397B-A17B 基准中，HumanEval 代码任务在并发 1 时，DFlash 的吞吐超过无投机基线的 **4.3 倍**，约为原生 MTP 的 **1.5 倍**。这组数据对应低并发代码生成。 [SGLang / Modal 基准](https://www.lmsys.org/blog/2026-06-15-next-generation-speculative-decoding-dflash-v2/) · [vLLM 实现](https://vllm-project.github.io/2026/07/28/speculators-parallel-drafting.html)
+
+### DSpark：根据置信度决定验证多少
+
+DSpark 先并行算出草稿块各位置的 logits，再用一个轻量的 Markov head 让靠后的位置考虑前面已选的 token。它还训练了置信度头来估计每个位置的接受概率。调度器结合候选前缀通过验证的概率和硬件实测的吞吐曲线，为同一个 batch 里的不同请求分配不同的验证长度。 [DSpark 论文](https://arxiv.org/html/2607.05147) · [SGLang 变长验证实现](https://www.lmsys.org/blog/2026-07-06-dspark-sglang/)
+
+DeepSeek 公开了真实用户流量下的对照数据。在总体吞吐相当时，相对于原线上方案 MTP-1，DSpark 让 V4-Flash 的单用户生成速度提高 **60%–85%**，V4-Pro 提高 **57%–78%**。这组对照体现了验证调度的作用：高并发下，验证长度过长会消耗本可以服务其他请求的算力。 [DSpark 论文 §5.4](https://arxiv.org/html/2607.05147#S5.SS4)
+
+### Suffix Decoding：用历史输出生成草稿
+
+Suffix Decoding 延续了 prompt lookup 的思路。它在当前或历史记录中寻找与已生成末尾匹配的 token 序列，再用这些匹配后经常出现的片段起草。它无需额外模型权重，在代码编辑、结构化输出和同一 prompt 的多次 rollout 等重复度较高的任务上尤其有用。 [Snowflake 工程报告](https://www.snowflake.com/en/blog/engineering/suffixdecoding-arctic-inference-vllm/)
+
+vLLM v0.34.0 把这套查找搬到了 GPU。在官方使用 Qwen2.5-7B 的服务压测中，并发 64 时，固定长度验证的吞吐只有无投机基线的 **0.65 倍**。开启自适应验证后，吞吐达到同一基线的 **1.22 倍**。即使生成草稿的成本很低，验证预算仍足以决定投机解码最终是加速还是减速。 [vLLM GPU 实现与服务压测](https://vllm-project.github.io/2026/11/30/suffix-decoding-mrv2.html#performance)
+
 ## 更细致的研究
 
 1. **怎样生成更好的候选？** 除了 Medusa、EAGLE 和 prompt lookup，还可以从外部文本或参考资料中检索可能的续写，再交给目标模型验证。 [REST](https://arxiv.org/abs/2311.08252)
