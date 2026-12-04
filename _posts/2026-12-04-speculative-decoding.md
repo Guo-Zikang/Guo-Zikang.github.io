@@ -63,10 +63,17 @@ lang: zh-CN
 
 可以用 Qwen3-0.6B 为 Qwen3-8B 起草。相比查找已有文本，小模型可以提出上下文里没出现过的续写。代价是要额外加载草稿模型、维护它的 KV cache，并在目标模型拒绝候选时让两个模型的缓存回到一致的前缀。是否更快取决于草稿成本和实际接受长度。
 
-### 在目标模型上附加预测结构
+### Medusa：用多个解码头预测未来位置
 
-- **Medusa** 在原模型顶部附加多个解码头，并行预测不同未来位置的 token，并把备选组合成候选树交给目标模型验证。各预测头像是从同一个隐藏状态出发，对不同距离的未来位置分别做预测。 [Medusa 论文](https://arxiv.org/abs/2401.10774)
-- **EAGLE** 在语言模型头之前的特征空间做自回归预测，再用目标模型的语言模型头把特征映射成 token 分布。同一段历史特征可能对应不同的采样结果，而这些 token 会导向不同的后续特征。EAGLE 因此额外输入前移一步的已采样 token 序列，让草稿网络知道前一步实际选了什么。原论文在 LLaMA2-Chat 70B 上报告了 **2.7–3.5 倍**的延迟加速。 [EAGLE 论文](https://arxiv.org/abs/2401.15077)
+Medusa 在原模型顶部附加多个解码头。各预测头从同一个隐藏状态出发，并行预测不同未来位置的 token，再把备选组合成候选树交给目标模型验证。 [Medusa 论文](https://arxiv.org/abs/2401.10774)
+
+### EAGLE 系列：从特征预测到多步起草
+
+**EAGLE-1 用目标模型的隐藏状态起草。** 目标模型已经为处理过的前缀算出了语言模型输出头（LM head）之前的隐藏状态。EAGLE 复用这些状态，让一个轻量草稿网络预测下一个位置的隐藏状态，再用目标模型的 LM head 得到候选 token 的分布。但同一个分布可以采样出不同的 token，而选中的 token 会影响下一个位置的隐藏状态。所以草稿网络还要看到**已经采样出来的 token**。例如，目标模型读完「我想喝」后，如果已经采样出「咖啡」，草稿网络就把「咖啡」的 embedding 也作为输入，再预测后续内容。原论文在 LLaMA2-Chat 70B 上报告了 **2.7–3.5 倍**的延迟加速。 [EAGLE 原论文](https://arxiv.org/html/2401.15077#S3.SS1)
+
+**EAGLE-2 根据上下文动态构建候选树。** 初版 EAGLE 用的是预设形状的候选树。EAGLE-2 发现，即使在同一深度，候选被接受的概率也会随上下文变化。它用草稿模型给出的 token 概率近似估计各节点的条件接受概率，并把从根到当前节点的分数连乘。这样，某个候选即使自身分数很高，只要它依赖的前缀不太可能通过，整条路径的优先级也会降低。EAGLE-2 先按路径分数选择要扩展的分支，再对整棵树重新排序，选出交给目标模型验证的节点。 [EAGLE-2 原论文 §3–4](https://arxiv.org/html/2406.16858#S3)
+
+**EAGLE-3 直接优化 token 预测，并在训练时模拟多步起草。** 初版 EAGLE 同时训练草稿网络去拟合目标模型的隐藏状态和预测 token。EAGLE-3 去掉隐藏状态拟合这个训练目标，改用目标模型低层、中层和高层的特征作为输入，直接优化 token 预测。继续往后猜时，目标模型还没处理那些候选位置，草稿网络就把自己上一步产生的内部向量作为下一步的输入。EAGLE-3 在训练时模拟这一过程，让草稿网络适应多步起草时实际会收到的输入。论文把这个做法称为 **training-time test**。推理时，EAGLE-3 仍可沿用 EAGLE-2 的动态候选树。 [EAGLE-3 原论文 §2.2–3.2](https://arxiv.org/html/2503.01840#S3)
 
 ## 投机解码的代价
 
@@ -89,11 +96,11 @@ DeepSeek-V3 在预训练时加入了多 token 预测（Multi-Token Prediction，
 
 vLLM 和 SGLang 都支持原生 MTP。SGLang 对 DeepSeek-V3 的测试显示，在 H200、TP=8 的设置下，相比普通解码，开启 MTP 后 batch size 1 的解码速度最高达到 **1.8 倍**，batch size 32 时达到 **1.5 倍**。 [SGLang 部署文档](https://sgl-project.github.io/basic_usage/deepseek_v3.html) · [vLLM 投机解码文档](https://docs.vllm.ai/en/latest/features/speculative_decoding/index.html)
 
-### EAGLE-3 / 3.1：让草稿模型适应更深的预测
+### EAGLE-3 / 3.1：SGLang 与 vLLM 实测
 
-前面介绍的 EAGLE 在特征空间预测下一步表示。EAGLE-3 改为融合目标模型低层、中层和高层的隐藏状态来预测 token，并在训练时让草稿模型接触自己预测产生的输入。EAGLE 3.1 进一步调整特征归一化和跨步反馈，让草稿在长上下文、不同聊天模板和系统提示下保持更稳定的接受长度。 [EAGLE-3 论文](https://arxiv.org/abs/2503.01840) · [EAGLE 3.1 技术介绍](https://vllm.ai/blog/2026-05-26-eagle-3-1)
+EAGLE-3 已接入 SGLang 和 vLLM。EAGLE-3 论文用单张 H100、Llama 3.1 8B Instruct 和 MT-Bench 测试 SGLang。在 batch size 为 1 时，关闭投机、使用 EAGLE-2、使用 EAGLE-3 的吞吐分别约为 **158、244 和 373 tokens/s**。另一组实验用固定的三 token 候选链，在 batch size 为 64 时，EAGLE-3 的吞吐为无投机基线的 **1.38 倍**。这组结果说明，在该设置下，即使使用固定长度的候选链，较大的 batch 也能从 EAGLE-3 获益。 [EAGLE-3 论文 §4.3，表 3–4](https://arxiv.org/html/2503.01840#S4.SS3)
 
-两个框架都支持 EAGLE-3。vLLM 团队还公布了 3.1 的服务基准。在 GB200、TP=4 上用 Kimi-K2.6-NVFP4 跑 SPEED-Bench 代码任务，相比关闭投机解码，并发 1 和 16 时的单用户输出吞吐分别达到 **2.03 倍**和 **1.66 倍**。 [SGLang 文档](https://docs.sglang.io/docs/advanced_features/speculative_decoding#eagle-3-decoding) · [vLLM 基准](https://vllm.ai/blog/2026-05-26-eagle-3-1)
+EAGLE 3.1 进一步调整了特征归一化和跨步反馈，让草稿在长上下文、不同聊天模板和系统提示下保持更稳定的接受长度。在 vLLM 公布的基准中，用 GB200、TP=4 和 Kimi-K2.6-NVFP4 跑 SPEED-Bench 代码任务，相比关闭投机，并发 1 和 16 时的单用户输出吞吐分别达到 **2.03 倍**和 **1.66 倍**。 [vLLM EAGLE 3.1 技术介绍与基准](https://vllm.ai/blog/2026-05-26-eagle-3-1)
 
 ### DFlash：一次前向生成整块草稿
 
