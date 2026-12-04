@@ -1,0 +1,16 @@
+---
+---
+
+@import "minima";
+
+.header-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-block: 1rem;
+
+  a,
+  a:visited {
+    color: $text-color;
+  }
+}
