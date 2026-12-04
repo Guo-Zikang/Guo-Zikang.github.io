@@ -3,6 +3,14 @@
 
 @import "minima";
 
+.post-title {
+  font-size: 2.375rem;
+
+  @include media-query($on-laptop) {
+    font-size: 2rem;
+  }
+}
+
 .header-nav {
   display: flex;
   align-items: center;
